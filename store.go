@@ -29,6 +29,7 @@ type counter struct {
 
 // totals is lifetime usage of one key, kept for the console.
 type totals struct {
+	Unpriced int64   `json:"unpriced,omitempty"`
 	Requests int64   `json:"requests"`
 	Tokens   int64   `json:"tokens"`
 	Cost     float64 `json:"cost"`
@@ -36,6 +37,7 @@ type totals struct {
 }
 
 type persisted struct {
+	Quotes   map[string]quote               `json:"quotes,omitempty"`
 	Version  int                            `json:"version"`
 	Revision int64                          `json:"revision"`
 	Config   Config                         `json:"config"`
@@ -70,7 +72,9 @@ func (c *compiled) policyFor(scope string) (*Policy, bool) {
 }
 
 type store struct {
-	cfg atomic.Pointer[compiled]
+	history *history
+	quotes  map[string]quote
+	cfg     atomic.Pointer[compiled]
 
 	mu       sync.Mutex
 	counters map[string]map[string]*counter
@@ -150,7 +154,7 @@ func openStore(path string, loc *time.Location) (*store, error) {
 		return nil, fmt.Errorf("invalid config in %s: %w", path, err)
 	}
 	s := &store{
-		counters: p.Counters,
+		counters: p.Counters, quotes: p.Quotes,
 		totals:   p.Totals,
 		path:     path,
 		loc:      loc,
@@ -158,6 +162,9 @@ func openStore(path string, loc *time.Location) (*store, error) {
 		seen:     make(map[string]struct{}, dedupSize),
 		stop:     make(chan struct{}),
 		done:     make(chan struct{}),
+	}
+	if s.quotes == nil {
+		s.quotes = map[string]quote{}
 	}
 	if s.counters == nil {
 		s.counters = map[string]map[string]*counter{}
@@ -171,21 +178,42 @@ func openStore(path string, loc *time.Location) (*store, error) {
 			return nil, err
 		}
 	}
+	abs, err := filepath.Abs(filepath.Join(filepath.Dir(path), "history.sqlite"))
+	if err != nil {
+		return nil, err
+	}
+	s.history, err = openHistory(abs)
+	if err != nil {
+		return nil, fmt.Errorf("open call history: %w", err)
+	}
 	go s.flusher()
 	return s, nil
+}
+
+func (s *store) zone() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.loc.String()
 }
 
 func (s *store) close() {
 	close(s.stop)
 	<-s.done
+	s.history.db.Close()
 }
 
 func (s *store) flusher() {
 	defer close(s.done)
+	cleanup := time.NewTicker(time.Hour)
+	defer cleanup.Stop()
 	t := time.NewTicker(flushInterval)
 	defer t.Stop()
 	for {
 		select {
+		case now := <-cleanup.C:
+			if err := s.history.purge(now); err != nil {
+				log.Printf("key-quota: purge history: %v", err)
+			}
 		case <-t.C:
 			s.flush()
 		case <-s.stop:
@@ -210,11 +238,16 @@ func (s *store) flush() {
 
 // writeLocked persists everything atomically. Caller holds s.mu.
 func (s *store) writeLocked() error {
+	return s.writeStateLocked(s.cfg.Load(), s.counters)
+}
+
+func (s *store) writeStateLocked(cfg *compiled, counters map[string]map[string]*counter) error {
 	raw, err := json.Marshal(persisted{
 		Version:  1,
-		Revision: s.revision,
-		Config:   s.cfg.Load().cfg,
-		Counters: s.counters,
+		Quotes:   s.quotes,
+		Revision: cfg.revision,
+		Config:   cfg.cfg,
+		Counters: counters,
 		Totals:   s.totals,
 	})
 	if err != nil {
@@ -285,6 +318,11 @@ var allow = Decision{Allowed: true}
 func (s *store) admit(scope, model, requestID string, now time.Time) Decision {
 	cfg := s.cfg.Load()
 	p, _ := cfg.policyFor(scope)
+	return s.check(p, scope, model, requestID, now, true)
+}
+
+// Restricted keys reserve request quota only once an allowed account is selected.
+func (s *store) check(p *Policy, scope, model, requestID string, now time.Time, count bool) Decision {
 	if p == nil {
 		return allow
 	}
@@ -301,6 +339,7 @@ func (s *store) admit(scope, model, requestID string, now time.Time) Decision {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if requestID != "" {
+		requestID = scope + "|" + requestID
 		if _, dup := s.seen[requestID]; dup {
 			return allow
 		}
@@ -320,6 +359,9 @@ func (s *store) admit(scope, model, requestID string, now time.Time) Decision {
 		if c.Used+need > l.Max || (need == 0 && c.Used >= l.Max) {
 			return Decision{Status: 429, Type: "quota_exceeded", Message: quotaMessage(l, s.resetAt(l, c))}
 		}
+	}
+	if !count {
+		return allow
 	}
 	for i := range p.Limits {
 		l := &p.Limits[i]
@@ -367,41 +409,56 @@ func trimFloat(v float64) string {
 
 // record settles a finished request's tokens and cost.
 func (s *store) record(scope, model string, u Usage, at time.Time) {
-	cfg := s.cfg.Load()
-	tokens := u.Tokens()
-	cost := 0.0
-	if rule, ok := priceFor(cfg.cfg.Pricing, model); ok {
-		cost = rule.cost(u)
-	}
-	p, _ := cfg.policyFor(scope)
+	s.settleUsage(scope, quote{Model: model, Source: "unpriced", At: at.Unix()}, u, at)
+}
 
+func (s *store) settleUsage(scope string, q quote, u Usage, at time.Time) quote {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	cfg := s.cfg.Load()
+	q.settle(cfg.cfg.Pricing, u)
+	s.rememberQuote(q)
+	model, tokens, cost := q.Model, u.Tokens(), 0.0
+	if q.Cost != nil {
+		cost = *q.Cost
+	}
+	p, _ := cfg.policyFor(scope)
 	t := s.totals[scope]
 	if t == nil {
 		t = &totals{}
 		s.totals[scope] = t
 	}
+	if q.Cost == nil {
+		t.Unpriced++
+	}
 	t.Requests++
 	t.Tokens += tokens
 	t.Cost += cost
-	t.LastUsed = at.Unix()
+	t.LastUsed = max(t.LastUsed, at.Unix())
 	s.dirty = true
 	if p == nil {
-		return
+		return q
 	}
 	for i := range p.Limits {
 		l := &p.Limits[i]
 		if !l.appliesTo(model) {
 			continue
 		}
-		switch l.Metric {
-		case MetricTokens:
-			s.current(scope, l, at).Used += float64(tokens)
-		case MetricCost:
-			s.current(scope, l, at).Used += cost
+		if l.Metric == MetricRequests {
+			continue
+		}
+		// A late stream from the previous window must never reset the current one.
+		if c := s.counters[scope][l.ID]; c != nil && c.Start > at.Unix() {
+			continue
+		}
+		c := s.current(scope, l, at)
+		if l.Metric == MetricTokens {
+			c.Used += float64(tokens)
+		} else {
+			c.Used += cost
 		}
 	}
+	return q
 }
 
 var errRevision = errors.New("revision mismatch")
@@ -417,36 +474,37 @@ func (s *store) replaceConfig(cfg Config, ifRevision int64) (int64, error) {
 	if ifRevision >= 0 && ifRevision != s.revision {
 		return 0, errRevision
 	}
+	// Publish only after the new policy and retained counters are durable.
+	next := compile(cfg, s.revision+1)
+	retained := make(map[string]map[string]*counter, len(s.counters))
 	for scope, byLimit := range s.counters {
-		p, own := cfg.Policies[scope]
-		var active *Policy
-		switch {
-		case own:
-			active = &p
-		case cfg.Default != nil:
-			active = cfg.Default
+		active, _ := next.policyFor(scope)
+		previous, _ := s.cfg.Load().policyFor(scope)
+		if active == nil || previous == nil {
+			continue
 		}
-		for id := range byLimit {
-			if active == nil || !hasLimit(active, id) {
-				delete(byLimit, id)
+		for _, l := range active.Limits {
+			if c := byLimit[l.ID]; c != nil && c.Window == l.Window && sameMetric(previous, l) {
+				if retained[scope] == nil {
+					retained[scope] = map[string]*counter{}
+				}
+				retained[scope][l.ID] = c
 			}
 		}
-		if len(byLimit) == 0 {
-			delete(s.counters, scope)
-		}
 	}
-	s.revision++
-	s.cfg.Store(compile(cfg, s.revision))
-	if err := s.writeLocked(); err != nil {
+	if err := s.writeStateLocked(next, retained); err != nil {
 		return 0, err
 	}
+	s.counters = retained
+	s.revision = next.revision
+	s.cfg.Store(next)
 	s.dirty = false
 	return s.revision, nil
 }
 
-func hasLimit(p *Policy, id string) bool {
+func sameMetric(p *Policy, next Limit) bool {
 	for _, l := range p.Limits {
-		if l.ID == id {
+		if l.ID == next.ID && l.Metric == next.Metric {
 			return true
 		}
 	}
@@ -512,9 +570,9 @@ type KeyView struct {
 }
 
 func (s *store) snapshot(scopes []string) (Config, int64, map[string]KeyView) {
-	cfg := s.cfg.Load()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	cfg := s.cfg.Load()
 	now := time.Now()
 	out := make(map[string]KeyView, len(scopes))
 	for _, scope := range scopes {
@@ -523,6 +581,10 @@ func (s *store) snapshot(scopes []string) (Config, int64, map[string]KeyView) {
 		if t := s.totals[scope]; t != nil {
 			v.Totals = *t
 		}
+		// Backfill is a reporting overlay, never a new debit against current limits.
+		past := s.history.imported[scope]
+		v.Totals.Cost += past.Cost
+		v.Totals.Unpriced += past.Unpriced
 		if p != nil {
 			v.Source = "default"
 			if own {

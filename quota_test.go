@@ -241,8 +241,9 @@ func TestTokenAndCostSettlementScopedByModel(t *testing.T) {
 			{ID: "usd", Metric: MetricCost, Window: WindowMonth, Max: 0.01},
 		}}},
 	})
-	s.record(keyA, "gpt-6.1-sol", gptUse, t0)
-	s.record(keyA, "claude-opus-5-5", Usage{Input: 5000, Output: 5000}, t0)
+	now := time.Now()
+	s.record(keyA, "gpt-6.1-sol", gptUse, now)
+	s.record(keyA, "claude-opus-5-5", Usage{Input: 5000, Output: 5000}, now)
 	_, _, v := s.snapshot([]string{keyA})
 	byID := map[string]LimitView{}
 	for _, l := range v[keyA].Limits {

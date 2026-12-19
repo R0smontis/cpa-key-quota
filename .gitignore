@@ -5,3 +5,7 @@
 /cpa-key-quota
 *.test
 *.out
+__pycache__/
+*.sqlite
+*.sqlite-*
+/key-quota.json

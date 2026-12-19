@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	basePath  = "/v0/management/plugins/" + pluginID
-	statePath = basePath + "/state"
+	basePath    = "/v0/management/plugins/" + pluginID
+	historyPath = basePath + "/history"
+	statePath   = basePath + "/state"
 	// Not "/config": CPA owns PUT /v0/management/plugins/:id/config and would
 	// write the body into the plugin's config.yaml block instead of calling us.
 	policyPath   = basePath + "/policy"
@@ -24,16 +25,14 @@ const (
 // interceptRequest decodes only what admission needs; the request body is
 // omitted by the host (request_interceptor_omit_body_before).
 type interceptRequest struct {
-	RequestID      string `json:"RequestID"`
-	Model          string `json:"Model"`
-	RequestedModel string `json:"RequestedModel"`
-	CallerScope    string `json:"CallerScope"`
-	Metadata       struct {
-		CallerScope string `json:"caller_scope"`
-	} `json:"Metadata"`
+	RequestID      string          `json:"RequestID"`
+	Model          string          `json:"Model"`
+	RequestedModel string          `json:"RequestedModel"`
+	CallerScope    string          `json:"CallerScope"`
+	Metadata       requestMetadata `json:"Metadata"`
 }
 
-func interceptBefore(raw []byte) ([]byte, error) {
+func intercept(raw []byte, after bool) ([]byte, error) {
 	s := global.get()
 	if s == nil {
 		return okNoop, nil
@@ -55,7 +54,20 @@ func interceptBefore(raw []byte) ([]byte, error) {
 	if model == "" {
 		model = strings.TrimSpace(req.Model)
 	}
-	d := s.admit(scope, model, req.RequestID, time.Now())
+	cfg := s.cfg.Load()
+	p, _ := cfg.policyFor(scope)
+	restricted := p != nil && p.AllowChannels != nil
+	if after {
+		if !restricted {
+			return okNoop, nil
+		}
+		if !p.allowsChannel(req.Metadata.AuthID) {
+			return terminate(403, "channel_not_allowed", "upstream account is not allowed for this API key", model)
+		}
+	} else if restricted && len(*p.AllowChannels) == 0 {
+		return terminate(403, "channel_not_allowed", "no upstream account is permitted for this API key", model)
+	}
+	d := s.check(p, scope, model, req.RequestID, time.Now(), after || !restricted)
 	if d.Allowed {
 		return okNoop, nil
 	}
@@ -63,11 +75,16 @@ func interceptBefore(raw []byte) ([]byte, error) {
 }
 
 type usageRecord struct {
-	Model       string      `json:"Model"`
-	Alias       string      `json:"Alias"`
-	APIKey      string      `json:"APIKey"`
-	RequestedAt time.Time   `json:"RequestedAt"`
-	Detail      usageDetail `json:"Detail"`
+	Provider                                                       string
+	Latency                                                        time.Duration
+	AuthID, ServiceTier, EffectiveServiceTier, ResponseServiceTier string
+	Failed                                                         bool
+	ResponseHeaders                                                http.Header
+	Model                                                          string      `json:"Model"`
+	Alias                                                          string      `json:"Alias"`
+	APIKey                                                         string      `json:"APIKey"`
+	RequestedAt                                                    time.Time   `json:"RequestedAt"`
+	Detail                                                         usageDetail `json:"Detail"`
 }
 
 // scopeCache avoids re-hashing the same raw key on every usage event. It is
@@ -118,7 +135,13 @@ func handleUsage(raw []byte) ([]byte, error) {
 	if at.IsZero() {
 		at = time.Now()
 	}
-	s.record(scopeOf(key), model, normalizeUsage(rec.Detail), at)
+	u := normalizeUsage(rec.Detail)
+	scope := scopeOf(key)
+	q := rec.observation(model, at)
+	if !rec.Failed || u.Tokens() > 0 {
+		q = s.settleUsage(scope, q, u, at)
+	}
+	s.history.add(scope, rec, q, u, at)
 	return okNoop, nil
 }
 
@@ -137,6 +160,7 @@ type resource struct {
 func managementRegistration() map[string]any {
 	return map[string]any{
 		"routes": []route{
+			{Method: http.MethodPost, Path: historyPath, Description: "Query the last 30 days of calls."},
 			{Method: http.MethodPost, Path: statePath, Description: "Read config and live counters for the given caller scopes."},
 			{Method: http.MethodPut, Path: policyPath, Description: "Replace policies, default policy and pricing."},
 			{Method: http.MethodPost, Path: usagePath, Description: "Reset or set a key's limit counters."},
@@ -176,6 +200,8 @@ func handleManagement(raw []byte) ([]byte, error) {
 		return jsonResponse(http.StatusRequestEntityTooLarge, errBody("request body too large"))
 	}
 	switch {
+	case method == http.MethodPost && path == historyPath:
+		return handleHistory(s, req.Body)
 	case method == http.MethodPost && path == statePath:
 		return handleState(s, req.Body)
 	case method == http.MethodPut && path == policyPath:
@@ -213,12 +239,21 @@ func handleState(s *store, body []byte) ([]byte, error) {
 		add(sc)
 	}
 	cfgOut, rev, keys := s.snapshot(scopes)
+	accounts, err := channels()
+	warning := ""
+	if err != nil {
+		warning = err.Error()
+	}
 	return jsonResponse(http.StatusOK, map[string]any{
-		"version":  pluginVersion,
-		"revision": rev,
-		"timezone": s.loc.String(),
-		"config":   cfgOut,
-		"keys":     keys,
+		"version":       pluginVersion,
+		"revision":      rev,
+		"timezone":      s.zone(),
+		"channels":      accounts,
+		"channel_error": warning,
+		"backfill":      s.history.imported,
+		"quotes":        s.observations(),
+		"config":        cfgOut,
+		"keys":          keys,
 	})
 }
 

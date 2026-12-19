@@ -41,15 +41,18 @@ type Limit struct {
 
 // Policy is the rule set of one API key (or of the default policy).
 type Policy struct {
-	Label      string   `json:"label,omitempty"`
-	Disabled   bool     `json:"disabled,omitempty"`
-	AllowModel []string `json:"allow_models,omitempty"` // empty: every model not denied
-	DenyModel  []string `json:"deny_models,omitempty"`
-	Limits     []Limit  `json:"limits,omitempty"`
+	// nil inherits unrestricted routing, an explicit empty list denies all.
+	AllowChannels *[]string `json:"allow_channels,omitempty"`
+	Label         string    `json:"label,omitempty"`
+	Disabled      bool      `json:"disabled,omitempty"`
+	AllowModel    []string  `json:"allow_models,omitempty"` // empty: every model not denied
+	DenyModel     []string  `json:"deny_models,omitempty"`
+	Limits        []Limit   `json:"limits,omitempty"`
 }
 
 // PriceRule prices one model pattern in USD per million tokens.
 type PriceRule struct {
+	Channel    string  `json:"channel,omitempty"`
 	Pattern    string  `json:"pattern"`
 	Input      float64 `json:"input"`
 	Output     float64 `json:"output"`
@@ -107,12 +110,15 @@ func (c *Config) normalize() error {
 	c.Policies = fixed
 	for i := range c.Pricing {
 		r := &c.Pricing[i]
+		if r.Channel != "" && !scopeRE.MatchString(r.Channel) {
+			return fmt.Errorf("pricing[%d]: invalid channel", i)
+		}
 		r.Pattern = strings.TrimSpace(r.Pattern)
 		if r.Pattern == "" {
 			return fmt.Errorf("pricing[%d]: pattern is required", i)
 		}
 		for _, v := range []float64{r.Input, r.Output, r.CacheRead, r.CacheWrite} {
-			if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+			if v < 0 || v > 1e15 || math.IsNaN(v) || math.IsInf(v, 0) {
 				return fmt.Errorf("pricing[%d]: prices must be finite and non-negative", i)
 			}
 		}
@@ -124,6 +130,20 @@ func normalizePolicy(p Policy, where string) (Policy, error) {
 	p.Label = strings.TrimSpace(p.Label)
 	if len(p.Label) > 80 {
 		return p, fmt.Errorf("%s: label too long", where)
+	}
+	if p.AllowChannels != nil {
+		ids := []string{}
+		seen := map[string]bool{}
+		for _, id := range *p.AllowChannels {
+			if !scopeRE.MatchString(id) {
+				return p, fmt.Errorf("%s: invalid channel ID", where)
+			}
+			if !seen[id] {
+				ids = append(ids, id)
+				seen[id] = true
+			}
+		}
+		p.AllowChannels = &ids
 	}
 	p.AllowModel = cleanPatterns(p.AllowModel)
 	p.DenyModel = cleanPatterns(p.DenyModel)
@@ -265,6 +285,10 @@ type Usage struct {
 func (u Usage) Tokens() int64 { return u.Input + u.CacheRead + u.CacheWrite + u.Output }
 
 type usageDetail struct {
+	Measurements []struct {
+		Name, Unit string
+		Value      *float64
+	}
 	InputTokens         int64 `json:"InputTokens"`
 	OutputTokens        int64 `json:"OutputTokens"`
 	ReasoningTokens     int64 `json:"ReasoningTokens"`
@@ -298,15 +322,22 @@ func normalizeUsage(d usageDetail) Usage {
 }
 
 func priceFor(rules []PriceRule, model string) (PriceRule, bool) {
+	return channelPrice(rules, model, "")
+}
+
+func channelPrice(rules []PriceRule, model, channel string) (PriceRule, bool) {
 	// Exact patterns win over globs; among globs the longest pattern wins.
 	best, bestScore := PriceRule{}, -1
 	for _, r := range rules {
-		if !globMatch(r.Pattern, model) {
+		if (r.Channel != "" && r.Channel != channel) || !globMatch(r.Pattern, model) {
 			continue
 		}
 		score := len(r.Pattern)
 		if !strings.ContainsAny(r.Pattern, "*?") {
 			score += 1 << 20
+		}
+		if r.Channel != "" {
+			score += 1 << 22
 		}
 		if score > bestScore {
 			best, bestScore = r, score

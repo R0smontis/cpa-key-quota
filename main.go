@@ -15,11 +15,11 @@ const (
 
 	// RPC schema 6 keeps management responses byte-exact; schema 2 is the floor
 	// for structured interceptor termination.
-	rpcSchemaVersion        uint32 = 6
+	rpcSchemaVersion        uint32 = 13
 	minimumRPCSchemaVersion uint32 = 2
 )
 
-var pluginVersion = "0.1.2"
+var pluginVersion = "0.3.0"
 
 func main() {}
 
@@ -48,10 +48,11 @@ type pluginConfig struct {
 func handleMethod(method string, request []byte) ([]byte, error) {
 	switch method {
 	case "request.intercept_before":
-		return interceptBefore(request)
+		return intercept(request, false)
 	case "request.intercept_after":
-		// Accounting happens once, before execution; the after hook is a no-op.
-		return okNoop, nil
+		return intercept(request, true)
+	case "scheduler.pick":
+		return pickChannel(request)
 	case "usage.handle":
 		return handleUsage(request)
 	case "plugin.register", "plugin.reconfigure":
@@ -106,6 +107,8 @@ func configure(raw []byte) ([]byte, error) {
 			},
 		},
 		"capabilities": map[string]any{
+			"scheduler":                            true,
+			"scheduler_across_priorities":          true,
 			"request_interceptor":                  schema >= minimumRPCSchemaVersion,
 			"request_interceptor_omit_body_before": true,
 			"request_interceptor_omit_body_after":  true,

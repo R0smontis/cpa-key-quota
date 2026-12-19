@@ -1,0 +1,28 @@
+server:
+  port: 8317
+management:
+  allow-remote: true
+  secret-key: "local-fake-mgmt"
+  disable-control-panel: true
+oauth:
+  auth-dir: /data/auths
+access:
+  api-keys: ["client1","client2"]
+plugins:
+  enabled: true
+  dir: /data/plugins
+  configs:
+    key-quota:
+      enabled: true
+      data_dir: /data/store
+      timezone: Asia/Shanghai
+api-keys:
+  openai-compatibility:
+    - name: upstream
+      base-url: http://127.0.0.1:9123/v1
+      keys:
+        - api-key: first
+        - api-key: second
+      models:
+        - name: sample
+        - name: sample2

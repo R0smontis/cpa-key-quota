@@ -32,20 +32,47 @@ typedef struct {
     cliproxy_plugin_shutdown_fn shutdown;
 } cliproxy_plugin_api;
 
+static inline int query_host(cliproxy_host_api *h, const char *method, cliproxy_buffer *out) {
+    return h->call(h->host_ctx, method, (const uint8_t*)"{}", 2, out);
+}
+static inline void release_host(cliproxy_host_api *h, cliproxy_buffer out) {
+    h->free_buffer(out.ptr, out.len);
+}
+
 extern int cliproxyPluginCall(char*, uint8_t*, size_t, cliproxy_buffer*);
 extern void cliproxyPluginFree(void*, size_t);
 extern void cliproxyPluginShutdown(void);
 */
 import "C"
 
-import "unsafe"
+import (
+	"encoding/json"
+	"errors"
+	"unsafe"
+)
 
 const abiVersion uint32 = 1
 
 //export cliproxy_plugin_init
-func cliproxy_plugin_init(_ *C.cliproxy_host_api, plugin *C.cliproxy_plugin_api) C.int {
+func cliproxy_plugin_init(host *C.cliproxy_host_api, plugin *C.cliproxy_plugin_api) C.int {
 	if plugin == nil {
 		return 1
+	}
+	if host != nil && host.call != nil && host.free_buffer != nil && uint32(host.abi_version) == abiVersion {
+		hostQuery = func(method string, dest any) error {
+			name := C.CString(method)
+			defer C.free(unsafe.Pointer(name))
+			var out C.cliproxy_buffer
+			rc := C.query_host(host, name, &out)
+			if out.ptr != nil {
+				defer C.release_host(host, out)
+			}
+			var env envelope
+			if rc != 0 || out.ptr == nil || out.len > 32<<20 || json.Unmarshal(unsafe.Slice((*byte)(out.ptr), int(out.len)), &env) != nil || !env.OK || json.Unmarshal(env.Result, dest) != nil {
+				return errors.New("读取 CPA 账号失败")
+			}
+			return nil
+		}
 	}
 	plugin.abi_version = C.uint32_t(abiVersion)
 	plugin.call = C.cliproxy_plugin_call_fn(C.cliproxyPluginCall)

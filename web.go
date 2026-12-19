@@ -9,7 +9,15 @@ import (
 )
 
 //go:embed web/console.html
-var consoleTemplate string
+var htmlTemplate string
+
+//go:embed web/console.css
+var consoleCSS string
+
+//go:embed web/console.js
+var consoleJS string
+
+var consoleTemplate = strings.NewReplacer("{{STYLE}}", consoleCSS, "{{SCRIPT}}", consoleJS).Replace(htmlTemplate)
 
 func consolePage() ([]byte, error) {
 	buf := make([]byte, 18)
